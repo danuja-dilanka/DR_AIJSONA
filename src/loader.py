@@ -1,6 +1,8 @@
 import json
 import os
-from typing import Dict, List, Optional, Tuple
+import re
+import threading
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from langchain_core.documents import Document
 
@@ -36,6 +38,23 @@ class PBACLoader:
 
         self._data_cache:   Dict[str, List[Dict]] = {}
         self._schema_cache: Dict[str, Dict]       = {}
+        # (filename, key_field) -> {key_value: record}; built once per file/key so
+        # relation lookups are O(1) instead of a linear scan per source row.
+        self._index_cache:  Dict[Tuple[str, str], Dict[Any, Dict]] = {}
+        # Serialises cache access: a rebuild may run while requests read the loader.
+        self._lock = threading.RLock()
+
+    def clear_cache(self) -> None:
+        """
+        Forget cached data, schemas, lookup indexes and role policies, so the next
+        call re-reads them from disk. Called on every rebuild so permission changes
+        in policy.json take effect.
+        """
+        with self._lock:
+            self._data_cache.clear()
+            self._schema_cache.clear()
+            self._index_cache.clear()
+            self._role_policies = self._load_role_policies()
 
     # ------------------------------------------------------------------
     # Policy helpers
@@ -108,6 +127,31 @@ class PBACLoader:
             self._schema_cache[filename] = {}
 
         return self._schema_cache[filename]
+
+    def _lookup_record(self, filename: str, key_field: str, value: Any) -> Optional[Dict]:
+        """
+        Return the first record in *filename* whose *key_field* equals *value*.
+
+        Builds a hash index on first use, so each lookup is O(1). Rows whose key
+        is missing or unhashable are left out of the index.
+        """
+        cache_key = (filename, key_field)
+        index = self._index_cache.get(cache_key)
+        if index is None:
+            index = {}
+            for record in self._load_data_file(filename):
+                k = record.get(key_field)
+                if k is None:
+                    continue
+                try:
+                    index.setdefault(k, record)  # first match wins, as before
+                except TypeError:
+                    continue  # unhashable key (list/dict) cannot be a join key
+            self._index_cache[cache_key] = index
+        try:
+            return index.get(value)
+        except TypeError:
+            return None
 
     # ------------------------------------------------------------------
     # PBAC filter
@@ -196,16 +240,12 @@ class PBACLoader:
                 continue
 
             # Load related data + schema
-            related_records = self._load_data_file(ref_file)
             related_schema_raw = self._load_schema_file(ref_file)
             related_attributes = related_schema_raw.get("attributes", {})
             related_relations  = related_schema_raw.get("relations", {})
 
-            # Find the matching record
-            matched = next(
-                (r for r in related_records if r.get(foreign_key) == local_value),
-                None,
-            )
+            # Find the matching record (hash lookup, not a scan of the related file)
+            matched = self._lookup_record(ref_file, foreign_key, local_value)
             if matched is None:
                 continue
 
@@ -234,6 +274,10 @@ class PBACLoader:
     # ------------------------------------------------------------------
 
     def load_documents(self, user_role: str) -> List[Document]:
+        with self._lock:
+            return self._load_documents(user_role)
+
+    def _load_documents(self, user_role: str) -> List[Document]:
         """
         Return a list of :class:`~langchain_core.documents.Document` objects
         accessible to *user_role*, with related fields merged inline.
@@ -294,3 +338,29 @@ class PBACLoader:
                 )
 
         return documents
+
+    def vocabulary(self) -> Set[str]:
+        with self._lock:
+            return self._vocabulary()
+
+    def _vocabulary(self) -> Set[str]:
+        """
+        Lower-cased word tokens from every string value in every schema-backed data
+        file, regardless of role. Used to recognise entity words (names, cities,
+        product names, IDs) in questions. Deliberately role-independent: a name the
+        current role cannot see still counts, which only makes cache matching stricter.
+        """
+        vocab: Set[str] = set()
+        if not os.path.isdir(self.data_path):
+            return vocab
+        for filename in os.listdir(self.data_path):
+            if not filename.endswith(".json") or not os.path.exists(os.path.join(self.schema_path, filename)):
+                continue
+            for record in self._load_data_file(filename):
+                for value in record.values():
+                    if isinstance(value, str):
+                        vocab.update(_TOKEN_RE.findall(value.lower()))
+        return vocab
+
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+")

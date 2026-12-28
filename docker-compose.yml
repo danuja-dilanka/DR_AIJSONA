@@ -12,8 +12,14 @@ services:
     restart: always
     depends_on:
       - ollama
+    # .env is excluded from the image (.dockerignore), so pass it at run time.
+    # Required there: OLLAMAMODEL, OLLAMAEMBEDMODEL, JWT_SECRET.
+    env_file:
+      - .env
     volumes:
       - ./data:/app/data
+      - ./schemas:/app/schemas
+      - ./policy.json:/app/policy.json
       - ./faiss_index:/app/faiss_index
       - ./cache_data:/app/cache_data
       - ./semantic_cache_data:/app/semantic_cache_data
@@ -21,6 +27,10 @@ services:
       - PYTHONPATH=/app
       - OLLAMA_BASE_URL=http://ollama:11434
       - OLLAMA_HOST=ollama
+      # Keep these paths aligned with the volume mounts above.
+      - FAISS_BASE_PATH=/app/faiss_index
+      - CACHE_PATH=/app/cache_data
+      - SEMANTIC_CACHE_PATH=/app/semantic_cache_data
     links:
       - ollama
 

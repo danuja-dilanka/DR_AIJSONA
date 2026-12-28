@@ -90,10 +90,10 @@ This enables cross-table questions like:
 - *"Total sales for Colombo customers?"*
 
 ### 🧠 Smarter Semantic Cache
-Queries containing specific IDs, invoice numbers, or numeric values are now excluded from semantic cache and always routed to the full RAG pipeline — preventing incorrect cached answers for queries that differ only by a specific value (e.g. `INV001` vs `INV002`).
+Semantic cache entries are now scoped per role and per index generation. A cached answer is reused only when its entity words match too: names, cities, product names, IDs and anything containing a digit. So `Kasun` and `Amara`, or `INV001` and `INV002`, never share an answer, and a staff user never receives an answer cached for an admin.
 
 ### 🔄 Cache Auto-Invalidation on Retrain
-The `/retrain` endpoint now automatically clears both the exact cache and semantic cache before rebuilding indexes, eliminating stale answers after data or schema updates.
+Every retrain creates a new index generation. Exact and semantic cache entries are keyed by generation, so answers from before a retrain are never served after it.
 
 ### 📁 Schema File Caching
 Data and schema files are cached in memory during a `load_documents` call, so relation resolution does not re-read the same file multiple times during indexing.
@@ -174,6 +174,8 @@ POLICY_FILE=./policy.json
 FAISS_BASE_PATH=./faiss_indexes
 CACHE_PATH=./cache_data
 SEMANTIC_CACHE_PATH=./semantic_cache_data
+RETRIEVAL_K=10          # candidates pulled from the vector index
+CONTEXT_TOP_N=3        # reranked passages sent to the LLM
 ```
 
 ### 2. Policy Configuration
@@ -197,9 +199,10 @@ curl -X POST http://localhost:8000/retrain \
   -H "Authorization: Bearer <ADMIN_JWT_TOKEN>"
 ```
 
-- Clears existing caches
-- Reads `policy.json`
-- Resolves relations and builds isolated FAISS indexes per role
+- Re-reads data, schema and `policy.json` from disk
+- Resolves relations and builds isolated FAISS indexes per role in a new index generation
+- Switches to the new generation only after every role is built, so queries keep working during a rebuild
+- Clears the exact cache; semantic and exact entries are also keyed by generation, so old answers are never served
 
 ---
 
@@ -237,7 +240,7 @@ Response `source` values:
 | `semantic_cache` | Returned from semantic similarity cache (< 150ms) |
 | `ai_engine`      | Full RAG pipeline executed (1.5s – 3s) |
 
-> **Note:** Queries containing specific IDs or numbers (e.g. `INV002`, `C001`) always bypass semantic cache and run the full RAG pipeline.
+> **Note:** A semantic hit requires the same entity words as the cached question (e.g. `INV002` or `Amara` will not match an answer about `INV001` or `Kasun`).
 
 ---
 
@@ -245,7 +248,7 @@ Response `source` values:
 
 **`POST /retrain`** *(Admin only)*
 
-Clears all caches and rebuilds all role-based FAISS indexes.
+Builds a new index generation for all roles (runs in the background) and clears the exact cache. Requests keep using the previous generation until the switch.
 
 ```bash
 curl -X POST http://localhost:8000/retrain \
@@ -303,9 +306,11 @@ curl -X POST http://localhost:8000/retrain \
 ## 🛡️ Security Model
 
 - **Zero Cloud Leakage** — Fully local inference via Ollama
+
+> **Limit:** the RAG pipeline retrieves only the top `RETRIEVAL_K` candidates and sends `CONTEXT_TOP_N` of them to the LLM. Questions that need totals or counts across many records (for example, "Total sales for Colombo customers?") can't be answered reliably this way, because the model sees only a few rows.
 - **Memory Isolation** — Role-based FAISS separation
 - **Strict Access Control** — Policy-driven field-level visibility
-- **ID-Aware Caching** — Specific value queries always bypass semantic cache
+- **Entity-Aware Caching** — Semantic hits require matching entity words, per role
 
 ---
 
